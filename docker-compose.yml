@@ -1,0 +1,10 @@
+services:
+  komari-agent:
+    build: .
+    container_name: komari-agent
+    restart: unless-stopped
+    environment:
+      KOMARI_HTTP_SERVER: ${KOMARI_HTTP_SERVER:?Set KOMARI_HTTP_SERVER}
+      KOMARI_TOKEN: ${KOMARI_TOKEN:?Set KOMARI_TOKEN}
+      KOMARI_DISABLE_REMOTE_CONTROL: ${KOMARI_DISABLE_REMOTE_CONTROL:-true}
+      KOMARI_AGENT_SCRIPT: ${KOMARI_AGENT_SCRIPT:-index.js}
