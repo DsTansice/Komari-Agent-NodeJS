@@ -15,7 +15,6 @@
     "system",
     "agent",
     "websocket",
-    "terminal",
     "remote-control"
   ],
   "author": "DsTansice",
@@ -24,7 +23,6 @@
     "node": ">=14.0.0"
   },
   "dependencies": {
-    "node-pty": "^1.0.0",
     "systeminformation": "^5.23.0",
     "ws": "^8.14.0"
   },

@@ -19,19 +19,12 @@ const net = require('net');
 const url = require('url');
 
 
-let si, pty, WebSocket, fetch;
+let si, WebSocket, fetch;
 
 try {
     si = require('systeminformation');
 } catch (e) {
     console.error('请先安装 systeminformation: npm install systeminformation');
-    process.exit(1);
-}
-
-try {
-    pty = require('node-pty');
-} catch (e) {
-    console.error('请先安装 node-pty: npm install node-pty');
     process.exit(1);
 }
 
@@ -160,8 +153,8 @@ function showHelp() {
     console.log('  -e,--http-server <url>     服务器地址 (也可通过 KOMARI_HTTP_SERVER 环境变量设置) (必须)');
     console.log('  -t,--token <token>          认证令牌 (也可通过 KOMARI_TOKEN 环境变量设置) (必须)');
     console.log('  --interval <sec>            实时数据上报间隔 (默认: 5.0秒，可通过 KOMARI_INTERVAL 环境变量设置)');
-    console.log('  --log-level <level>         日志级别: 0=关闭Debug日志, 1=基本信息, 2=WebSocket传输，3=终端日志，4网络统计日志，5磁盘统计日志');
-    console.log('  --disable-web-ssh           禁用远程控制功能 (远程执行和终端)');
+    console.log('  --log-level <level>         日志级别: 0=关闭Debug日志, 1=基本信息, 2=WebSocket传输，3=远程执行日志，4网络统计日志，5磁盘统计日志');
+    console.log('  --disable-web-ssh           禁用远程命令执行');
     console.log('  --help                      显示此帮助信息');
     console.log();
     console.log('环境变量配置:');
@@ -532,147 +525,6 @@ class SystemInfoCollector {
     }
 }
 
-// ==================== 终端会话处理器 ====================
-
-class TerminalSessionHandler {
-    constructor() {
-        this.process = null;
-        this.heartbeatTimeout = null;
-        this.lastHeartbeat = 0;
-        this.HEARTBEAT_TIMEOUT = 30000; // 30秒
-    }
-
-    async cleanup() {
-        Logger.info('执行终端资源清理...');
-
-        if (this.process) {
-            try {
-                this.process.kill();
-                this.process = null;
-            } catch (e) {
-                Logger.debug(`清理进程失败: ${e.message}`);
-            }
-        }
-    }
-
-    async startSession(requestId, server, token) {
-        const log = (msg) => Logger.info(`[终端会话 ${requestId}] ${msg}`);
-
-        log('启动终端会话');
-
-        try {
-            const terminalUrl = server.replace('http', 'ws') + `/api/clients/terminal?token=${token}&id=${requestId}`;
-            log(`连接终端 WebSocket: ${terminalUrl}`);
-
-            const ws = new WebSocket(terminalUrl);
-
-            await new Promise((resolve, reject) => {
-                ws.on('open', resolve);
-                ws.on('error', reject);
-                setTimeout(() => reject(new Error('连接超时')), 10000);
-            });
-
-            log('终端 WebSocket 连接成功');
-            await this._runTerminal(ws, requestId, log);
-
-        } catch (e) {
-            if (e.message && e.message.includes('ConnectionClosed')) {
-                log('[终端会话] 客户端连接已断开 (未收到关闭帧)');
-            } else {
-                log(`终端会话异常: ${e.message}`);
-            }
-        } finally {
-            await this.cleanup();
-            log(`[终端会话] 资源清理完毕: ${requestId}`);
-        }
-    }
-
-    async _runTerminal(websocket, requestId, log) {
-        try {
-            const shell = process.env.SHELL || '/bin/bash';
-            const env = { ...process.env };
-            delete env.PROMPT_COMMAND;
-
-            this.process = pty.spawn(shell, [], {
-                name: 'xterm-color',
-                cols: 80,
-                rows: 24,
-                cwd: process.env.PWD || process.cwd(),
-                env: env
-            });
-
-            log(`终端进程已启动 (PID: ${this.process.pid})`);
-
-            // 处理 PTY 输出到 WebSocket
-            this.process.on('data', (data) => {
-                if (websocket.readyState === WebSocket.OPEN) {
-                    websocket.send(data);
-                }
-            });
-
-            this.process.on('exit', (code) => {
-                log(`终端进程退出，代码: ${code}`);
-                if (websocket.readyState === WebSocket.OPEN) {
-                    websocket.close();
-                }
-            });
-
-            // 处理 WebSocket 输入到 PTY
-            websocket.on('message', (data) => {
-                // 数据可能是字符串或 Buffer
-                const message = data.toString();
-
-                try {
-                    // 尝试解析为 JSON（控制消息）
-                    const parsed = JSON.parse(message);
-
-                    // 处理控制消息
-                    if (parsed.type === 'resize' && parsed.cols && parsed.rows) {
-                        this.process.resize(parsed.cols, parsed.rows);
-                        log(`调整终端大小: ${parsed.cols}x${parsed.rows}`);
-                        return;
-                    }
-
-                    if (parsed.type === 'input' && parsed.data) {
-                        // 输入数据，解码后写入 PTY
-                        const inputData = Buffer.from(parsed.data, 'base64').toString();
-                        this.process.write(inputData);
-                        log(`收到终端输入，长度: ${inputData.length} 字符`);
-                        return;
-                    }
-
-                    if (parsed.type === 'heartbeat') {
-                        // 心跳消息，忽略
-                        return;
-                    }
-
-                    // 其他未知类型的 JSON 消息，忽略
-                    log(`收到未知控制消息类型: ${parsed.type}`);
-
-                } catch (e) {
-                    // 不是有效的 JSON，视为原始终端输入（向后兼容）
-                    this.process.write(message);
-                }
-            });
-
-            websocket.on('close', () => {
-                log('WebSocket 连接关闭');
-                this.process.kill();
-            });
-
-            // 等待进程结束
-            await new Promise((resolve) => {
-                this.process.on('exit', resolve);
-                websocket.on('close', resolve);
-            });
-
-        } catch (e) {
-            log(`启动终端失败: ${e.message}`);
-            await this.cleanup();
-        }
-    }
-}
-
 // ==================== 事件处理器 ====================
 
 class EventHandler {
@@ -693,9 +545,6 @@ class EventHandler {
                 break;
             case 'ping':
                 await this._handlePingTask(event);
-                break;
-            case 'terminal':
-                await this._handleTerminal(event);
                 break;
             default:
                 Logger.warning(`未知的事件类型: ${messageType}`);
@@ -952,38 +801,6 @@ class EventHandler {
         // 注意：这里需要通过 WebSocket 上报，在主监控循环中实现
     }
 
-    async _handleTerminal(event) {
-        if (this.disableRemoteControl) {
-            Logger.warning('远程终端功能已被禁用，忽略请求');
-            return;
-        }
-
-        const requestId = event.request_id || '';
-        if (!requestId) {
-            Logger.error('终端连接请求缺少 request_id');
-            return;
-        }
-
-        Logger.info(`建立终端连接: ${requestId}`);
-        this._startTerminalSession(requestId);
-    }
-
-    async _startTerminalSession(requestId) {
-        const log = (msg) => Logger.info(`[终端会话] ${msg}`);
-
-        log(`启动终端会话: ${requestId}`);
-
-        try {
-            const handler = new TerminalSessionHandler();
-            await handler.startSession(
-                requestId,
-                this.config.httpServer,
-                this.config.token
-            );
-        } catch (e) {
-            log(`启动终端会话失败: ${e.message}`);
-        }
-    }
 }
 
 // ==================== 主监控客户端 ====================
@@ -1156,7 +973,6 @@ async function checkEnvironment() {
     // 检查必要模块
     const requiredModules = [
         ['systeminformation', 'systeminformation'],
-        ['node-pty', 'node-pty'],
         ['ws', 'ws']
     ];
 
